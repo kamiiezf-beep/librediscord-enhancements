@@ -1,0 +1,78 @@
+From f2e4d91113a5e75dcfc5d091df7d11ce0a75a6f2 Mon Sep 17 00:00:00 2001
+From: kamiiezf-beep <kamii.ezf@gmail.com>
+Date: Thu, 3 Dec 2026 17:11:19 -0800
+Subject: [PATCH 1/2] voice_receiver: stop leaking a decoder every time someone
+ talks
+
+Three defects in the receive path, all visible as audio problems:
+
+- VoiceReceiver_voice_speaking() looked an entry up and then ignored the
+  result, so a SPEAKING event for somebody already in the call built a second
+  entry. The first one stayed in the list with its own decoder and ring buffer
+  and kept being summed into the output, so that person got louder every time
+  they started talking. A repeat SPEAKING now updates the ssrc in place.
+- VoiceReceiver_voice_remove() called g_list_remove() before checking whether
+  the entry existed. A USER_LEFT for somebody already gone is routine, and
+  removing a pointer that is not in the list is undefined.
+- calc_amplitude() assigned the epsilon floor to sum_l/sum_r instead of
+  rms_l/rms_r, so silence produced -INFINITY and then NaN in the VU meter.
+---
+ src/voice_receiver.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/src/voice_receiver.c b/src/voice_receiver.c
+index ab1b387..988c62c 100644
+--- a/src/voice_receiver.c
++++ b/src/voice_receiver.c
+@@ -1,3 +1,4 @@
++#include <float.h>
+ #include <math.h>
+ 
+ #include "voice_receiver.h"
+@@ -37,6 +38,18 @@ static inline VoiceReceiverVoice *find_voice_by_ssrc(VoiceReceiver *voice_receiv
+ void VoiceReceiver_voice_speaking(VoiceReceiver *voice_receiver, guint32 ssrc, guint64 user_id){
+     VoiceReceiverVoice *voice = find_voice_by_user_id(voice_receiver, user_id);
+ 
++    /* A SPEAKING event for somebody already in the call means their ssrc moved,
++       not that they are a new speaker. Reusing the entry keeps their decoder,
++       their buffer and the volume the user set for them; making a second one
++       leaked the first, which stayed in the list and kept being summed into the
++       output, so their audio got louder every time they spoke. */
++    if(voice){
++        g_mutex_lock(voice_receiver->mutex);
++        voice->ssrc = ssrc;
++        g_mutex_unlock(voice_receiver->mutex);
++        return;
++    }
++
+     voice = g_new0(VoiceReceiverVoice, 1);
+     voice->ssrc = ssrc;
+     voice->user_id = user_id;
+@@ -58,10 +71,13 @@ void VoiceReceiver_voice_speaking(VoiceReceiver *voice_receiver, guint32 ssrc, g
+ 
+ void VoiceReceiver_voice_remove(VoiceReceiver *voice_receiver, guint64 user_id){
+     VoiceReceiverVoice *voice = find_voice_by_user_id(voice_receiver, user_id);
++    /* Before the list operation, not after: removing a pointer that is not in
++       the list is undefined, and a USER_LEFT for somebody already gone is
++       normal here. */
++    if(!voice) return;
+     g_mutex_lock(voice_receiver->mutex);
+     voice_receiver->voices = g_list_remove(voice_receiver->voices, (gpointer) voice);
+     g_mutex_unlock(voice_receiver->mutex);
+-    if(!voice) return;
+     opus_decoder_destroy(voice->decoder);
+     Ringbuf_destroy(voice->buffer);
+     g_free(voice);
+@@ -81,9 +97,9 @@ static inline void calc_amplitude(float *data, int samples, float volume[2]){
+     }
+     float rms_l = sqrtf(sum_l / samples);
+     float rms_r = sqrtf(sum_r / samples);
+-    // Prevent log of 0
+-    if(rms_l <= .0f) sum_l = FLT_EPSILON;
+-    if(rms_r <= .0f) sum_r = FLT_EPSILON;
++    // Prevent log of 0: -INFINITY propagates into the VU meter as NaN
++    if(rms_l <= .0f) rms_l = FLT_EPSILON;
++    if(rms_r <= .0f) rms_r = FLT_EPSILON;
+     volume[0] = amp2dB(rms_l);
+     volume[1] = amp2dB(rms_r);
+ }
